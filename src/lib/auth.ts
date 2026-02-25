@@ -4,6 +4,8 @@ import { compare } from 'bcryptjs';
 import { prisma } from './db';
 
 export const { handlers, auth, signIn, signOut } = NextAuth({
+    secret: process.env.NEXTAUTH_SECRET || process.env.AUTH_SECRET,
+    trustHost: true,
     providers: [
         Credentials({
             name: 'credentials',

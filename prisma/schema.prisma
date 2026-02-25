@@ -29,6 +29,7 @@ model Invoice {
   total        Float?
   tax          Float?
   paymentMethod String?
+  invoiceNumber String?
   category     String?
   confidence   Float?
   verified     Boolean       @default(false)

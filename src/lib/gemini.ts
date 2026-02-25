@@ -1,6 +1,97 @@
-import { GoogleGenerativeAI } from '@google/generative-ai';
+import { GoogleGenerativeAI } from "@google/generative-ai";
 
-const genAI = new GoogleGenerativeAI(process.env.GEMINI_API_KEY || '');
+type GenerateContentInput =
+    Parameters<ReturnType<GoogleGenerativeAI["getGenerativeModel"]>["generateContent"]>[0];
+
+function requireApiKey(): string {
+    const apiKey = (process.env.GEMINI_API_KEY || "").trim();
+    if (!apiKey) {
+        throw new Error("GEMINI_API_KEY eksik. .env dosyana GEMINI_API_KEY ekleyip serverı yeniden başlat.");
+    }
+    return apiKey;
+}
+
+function normalizeModelName(name: string): string {
+    // Accept: "models/gemini-2.5-flash" or "gemini-2.5-flash"
+    return name.trim().replace(/^models\//, "");
+}
+
+async function listGenerateContentModels(apiKey: string): Promise<string[]> {
+    // Gemini Developer API models.list (v1beta)
+    // Docs: https://generativelanguage.googleapis.com/v1beta/models  :contentReference[oaicite:2]{index=2}
+    const url = `https://generativelanguage.googleapis.com/v1beta/models?key=${encodeURIComponent(apiKey)}`;
+
+    const res = await fetch(url);
+    if (!res.ok) {
+        const body = await res.text().catch(() => "");
+        throw new Error(`models.list başarısız: HTTP ${res.status} ${res.statusText}. ${body.slice(0, 200)}`);
+    }
+
+    const data = (await res.json()) as {
+        models?: { name?: string; supportedActions?: string[] }[];
+    };
+
+    const models = (data.models || [])
+        .filter((m) => (m.supportedActions || []).includes("generateContent"))
+        .map((m) => normalizeModelName(m.name || ""))
+        .filter(Boolean);
+
+    // Uniq
+    return Array.from(new Set(models));
+}
+
+async function getModelCandidates(apiKey: string): Promise<string[]> {
+    const envModel = normalizeModelName(process.env.GEMINI_MODEL || "");
+
+    // "Güvenli" başlangıç adayları (stable + yaygın alias)
+    // Not: Model isimleri zamanla değişebilir; asıl kaynak listModels. :contentReference[oaicite:3]{index=3}
+    const preferred = [
+        envModel,
+        "gemini-2.5-flash",
+        "gemini-flash-latest",
+    ].filter(Boolean);
+
+    // API'den gerçekten desteklenenleri çek (404 riskini minimize eder)
+    let available: string[] = [];
+    try {
+        available = await listGenerateContentModels(apiKey);
+    } catch {
+        // list başarısızsa yine preferred ile deneyeceğiz
+        available = [];
+    }
+
+    // Önce preferred içinde API'nin bildiklerini öne al, sonra kalanları ekle
+    const preferredInAvailable = preferred.filter((m) => available.includes(m));
+    const fallbackPool = available.filter((m) => !preferredInAvailable.includes(m));
+
+    // Çok şişmesin diye fallback’i makul sınırla
+    const merged = [...preferredInAvailable, ...preferred.filter((m) => !preferredInAvailable.includes(m)), ...fallbackPool.slice(0, 10)];
+
+    return Array.from(new Set(merged)).filter(Boolean);
+}
+
+async function generateContentWithFallback(contents: GenerateContentInput) {
+    const apiKey = requireApiKey();
+    const genAI = new GoogleGenerativeAI(apiKey);
+
+    const candidates = await getModelCandidates(apiKey);
+    let lastErr: unknown;
+
+    for (const modelName of candidates) {
+        try {
+            const model = genAI.getGenerativeModel({ model: modelName });
+            return await model.generateContent(contents);
+        } catch (e: any) {
+            // Hangi modelde patladığını loglamak debug'ı kolaylaştırır
+            lastErr = new Error(
+                `[${modelName}] ${e?.message || String(e)}`
+            );
+        }
+    }
+
+    const suffix = lastErr instanceof Error ? ` Detay: ${lastErr.message}` : "";
+    throw new Error(`Gemini isteği başarısız. Denenen modeller: ${candidates.join(", ")}.${suffix}`);
+}
 
 export interface ExtractedInvoice {
     merchantName: string | null;
@@ -58,18 +149,13 @@ JSON formatında döndür:
 
 SADECE JSON döndür, başka açıklama yapma.`;
 
-export async function extractInvoice(
-    imageBase64: string,
-    mimeType: string
-): Promise<ExtractedInvoice> {
-    const model = genAI.getGenerativeModel({ model: 'gemini-1.5-flash' });
-
-    const result = await model.generateContent([
+export async function extractInvoice(imageBase64: string, mimeType: string): Promise<ExtractedInvoice> {
+    const result = await generateContentWithFallback([
         EXTRACTION_PROMPT,
         {
             inlineData: {
                 data: imageBase64,
-                mimeType: mimeType,
+                mimeType,
             },
         },
     ]);
@@ -79,26 +165,21 @@ export async function extractInvoice(
     // Parse JSON from response (handle markdown code blocks)
     let jsonStr = responseText;
     const jsonMatch = responseText.match(/```(?:json)?\s*([\s\S]*?)```/);
-    if (jsonMatch) {
-        jsonStr = jsonMatch[1].trim();
-    }
+    if (jsonMatch) jsonStr = jsonMatch[1].trim();
 
-    let parsed;
+    let parsed: any;
     try {
         parsed = JSON.parse(jsonStr);
     } catch {
-        throw new Error('AI yanıtı geçerli JSON değil: ' + responseText.substring(0, 200));
+        throw new Error("AI yanıtı geçerli JSON değil: " + responseText.substring(0, 200));
     }
 
     // Validate and compute totals
     const reviewReasons: string[] = [];
     let needsReview = false;
 
-    if (parsed.items && parsed.items.length > 0 && parsed.total) {
-        const itemsSum = parsed.items.reduce(
-            (sum: number, item: ExtractedItem) => sum + (item.totalPrice || 0),
-            0
-        );
+    if (Array.isArray(parsed.items) && parsed.items.length > 0 && typeof parsed.total === "number") {
+        const itemsSum = parsed.items.reduce((sum: number, item: ExtractedItem) => sum + (item?.totalPrice || 0), 0);
         const diff = Math.abs(itemsSum - parsed.total);
         const tolerance = parsed.total * 0.02; // 2% tolerance
         if (diff > tolerance && diff > 0.5) {
@@ -109,40 +190,35 @@ export async function extractInvoice(
         }
     }
 
-    if (parsed.confidence && parsed.confidence < 0.6) {
+    if (typeof parsed.confidence === "number" && parsed.confidence < 0.6) {
         needsReview = true;
-        reviewReasons.push('Genel güven skoru düşük');
+        reviewReasons.push("Genel güven skoru düşük");
     }
 
-    if (!parsed.merchantName) {
-        reviewReasons.push('Mağaza adı tespit edilemedi');
-    }
+    if (!parsed.merchantName) reviewReasons.push("Mağaza adı tespit edilemedi");
+    if (!parsed.invoiceDate) reviewReasons.push("Tarih tespit edilemedi");
 
-    if (!parsed.invoiceDate) {
-        reviewReasons.push('Tarih tespit edilemedi');
-    }
-
-    if (!parsed.total) {
+    if (parsed.total == null) {
         needsReview = true;
-        reviewReasons.push('Toplam tutar tespit edilemedi');
+        reviewReasons.push("Toplam tutar tespit edilemedi");
     }
 
     return {
         merchantName: parsed.merchantName || null,
         invoiceDate: parsed.invoiceDate || null,
-        total: parsed.total || null,
-        currency: parsed.currency || 'TRY',
-        tax: parsed.tax || null,
+        total: typeof parsed.total === "number" ? parsed.total : null,
+        currency: parsed.currency || "TRY",
+        tax: typeof parsed.tax === "number" ? parsed.tax : null,
         paymentMethod: parsed.paymentMethod || null,
         items: (parsed.items || []).map((item: ExtractedItem) => ({
-            name: item.name,
-            qty: item.qty || 1,
-            unitPrice: item.unitPrice || null,
-            totalPrice: item.totalPrice || 0,
-            confidence: item.confidence || 0.5,
+            name: item?.name || "",
+            qty: item?.qty || 1,
+            unitPrice: item?.unitPrice ?? null,
+            totalPrice: item?.totalPrice || 0,
+            confidence: item?.confidence || 0.5,
         })),
-        confidence: parsed.confidence || 0.5,
-        rawText: parsed.rawText || '',
+        confidence: typeof parsed.confidence === "number" ? parsed.confidence : 0.5,
+        rawText: parsed.rawText || "",
         needsReview,
         reviewReasons,
     };
@@ -159,19 +235,13 @@ export async function generateInsights(
     month: string,
     year: string
 ): Promise<string> {
-    const model = genAI.getGenerativeModel({ model: 'gemini-1.5-flash' });
-
     const totalSpend = invoices.reduce((s, inv) => s + (inv.total || 0), 0);
     const merchantCounts: Record<string, number> = {};
     const categoryCounts: Record<string, number> = {};
 
     invoices.forEach((inv) => {
-        if (inv.merchantName) {
-            merchantCounts[inv.merchantName] = (merchantCounts[inv.merchantName] || 0) + (inv.total || 0);
-        }
-        if (inv.category) {
-            categoryCounts[inv.category] = (categoryCounts[inv.category] || 0) + (inv.total || 0);
-        }
+        if (inv.merchantName) merchantCounts[inv.merchantName] = (merchantCounts[inv.merchantName] || 0) + (inv.total || 0);
+        if (inv.category) categoryCounts[inv.category] = (categoryCounts[inv.category] || 0) + (inv.total || 0);
     });
 
     const dataSummary = JSON.stringify({
@@ -203,6 +273,6 @@ KURALLAR:
 
 Kısa ve öz ol. Markdown formatında yaz.`;
 
-    const result = await model.generateContent(prompt);
+    const result = await generateContentWithFallback(prompt);
     return result.response.text();
 }
