@@ -1,0 +1,76 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "sqlite"
+  url      = env("DATABASE_URL")
+}
+
+model User {
+  id                String             @id @default(uuid())
+  email             String             @unique
+  passwordHash      String
+  name              String?
+  createdAt         DateTime           @default(now())
+  updatedAt         DateTime           @updatedAt
+  invoices          Invoice[]
+  categoryOverrides CategoryOverride[]
+}
+
+model Invoice {
+  id           String        @id @default(uuid())
+  userId       String
+  user         User          @relation(fields: [userId], references: [id], onDelete: Cascade)
+  uploadDate   DateTime      @default(now())
+  merchantName String?
+  invoiceDate  DateTime?
+  currency     String        @default("TRY")
+  total        Float?
+  tax          Float?
+  paymentMethod String?
+  category     String?
+  confidence   Float?
+  verified     Boolean       @default(false)
+  needsReview  Boolean       @default(false)
+  rawText      String?
+  parsedJson   String?
+  fileRef      String?
+  fileName     String?
+  fileSize     Int?
+  mimeType     String?
+  status       String        @default("processing") // processing, completed, failed
+  errorMessage String?
+  items        InvoiceItem[]
+  createdAt    DateTime      @default(now())
+  updatedAt    DateTime      @updatedAt
+
+  @@index([userId])
+  @@index([userId, invoiceDate])
+}
+
+model InvoiceItem {
+  id         String  @id @default(uuid())
+  invoiceId  String
+  invoice    Invoice @relation(fields: [invoiceId], references: [id], onDelete: Cascade)
+  name       String
+  qty        Float?  @default(1)
+  unitPrice  Float?
+  totalPrice Float?
+  category   String?
+  confidence Float?
+  userEdited Boolean @default(false)
+
+  @@index([invoiceId])
+}
+
+model CategoryOverride {
+  id             String @id @default(uuid())
+  userId         String
+  user           User   @relation(fields: [userId], references: [id], onDelete: Cascade)
+  normalizedName String
+  category       String
+
+  @@unique([userId, normalizedName])
+  @@index([userId])
+}
